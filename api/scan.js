@@ -32,7 +32,7 @@ export default async function handler(req, res) {
 }`;
 
     const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -64,7 +64,8 @@ export default async function handler(req, res) {
     }
 
     const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
-    const parsed = JSON.parse(rawText);
+    const cleanedText = rawText.replace(/```json|```/gi, "").trim();
+    const parsed = JSON.parse(cleanedText);
 
     return res.status(200).json({ result: parsed });
   } catch (error) {
