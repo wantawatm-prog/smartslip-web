@@ -1,0 +1,572 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SmartSlip | บันทึกรายรับรายจ่าย</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Prompt:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    body { font-family: 'Prompt', sans-serif; background-color: #f8fafc; color: #0f172a; }
+  </style>
+</head>
+<body class="min-h-screen pb-24">
+  <div id="app"></div>
+
+  <script>
+    const CATEGORIES = [
+      { name: "อาหาร", color: "#f97316", badge: "bg-orange-50 text-orange-700 border-orange-200" },
+      { name: "เดินทาง", color: "#3b82f6", badge: "bg-blue-50 text-blue-700 border-blue-200" },
+      { name: "ช้อปปิ้ง", color: "#ec4899", badge: "bg-pink-50 text-pink-700 border-pink-200" },
+      { name: "บิล/น้ำไฟ", color: "#8b5cf6", badge: "bg-purple-50 text-purple-700 border-purple-200" },
+      { name: "รายรับ/เงินเดือน", color: "#10b981", badge: "bg-emerald-50 text-emerald-700 border-emerald-200" },
+      { name: "อื่นๆ", color: "#64748b", badge: "bg-slate-100 text-slate-700 border-slate-200" },
+    ];
+
+    const getToday = () => new Date().toISOString().split("T")[0];
+    const getNowTime = () => new Date().toTimeString().slice(0, 5);
+
+    const state = {
+      transactions: [],
+      pin: "",
+      showPinModal: false,
+      filterType: "all",
+      filterCategory: "all",
+      searchQuery: "",
+      isModalOpen: false,
+      mode: "scan",
+      editingId: null,
+      isScanning: false,
+      scanError: "",
+      duplicateWarning: false,
+      previewImage: null,
+      zoomImage: null,
+      zoomScale: 1,
+      form: {
+        type: "expense",
+        amount: "",
+        date: getToday(),
+        time: getNowTime(),
+        merchant: "",
+        category: "อาหาร",
+        ref_id: "",
+        note: "",
+      },
+    };
+
+    function loadStorage() {
+      try {
+        const tx = localStorage.getItem("smartslip_tx_v2");
+        const pin = localStorage.getItem("smartslip_pin_v2");
+        if (tx) state.transactions = JSON.parse(tx);
+        if (pin) state.pin = pin;
+      } catch (e) {}
+    }
+
+    function saveStorage() {
+      try {
+        localStorage.setItem("smartslip_tx_v2", JSON.stringify(state.transactions));
+      } catch (e) {
+        alert("พื้นที่เก็บข้อมูลบนเบราว์เซอร์เต็ม แนะนำให้ Export CSV และลบรายการเก่าบางส่วน");
+      }
+    }
+
+    function compressImage(file, maxWidth = 1000, quality = 0.75) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = (ev) => {
+          const img = new Image();
+          img.onload = () => {
+            const canvas = document.createElement("canvas");
+            let w = img.width;
+            let h = img.height;
+            if (w > maxWidth) {
+              h = Math.round((h * maxWidth) / w);
+              w = maxWidth;
+            }
+            canvas.width = w;
+            canvas.height = h;
+            canvas.getContext("2d").drawImage(img, 0, 0, w, h);
+            resolve(canvas.toDataURL("image/jpeg", quality));
+          };
+          img.onerror = reject;
+          img.src = ev.target.result;
+        };
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
+    }
+
+    async function handleImageUpload(file) {
+      if (!file) return;
+      state.scanError = "";
+      state.duplicateWarning = false;
+      state.isScanning = true;
+      render();
+
+      try {
+        const compressed = await compressImage(file);
+        state.previewImage = compressed;
+        render();
+
+        const base64Data = compressed.split(",")[1];
+        const res = await fetch("/api/scan", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-app-pin": state.pin,
+          },
+          body: JSON.stringify({ imageBase64: base64Data, mimeType: "image/jpeg" }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          if (res.status === 401) state.showPinModal = true;
+          throw new Error(data.error || "ไม่สามารถอ่านข้อมูลสลิปได้");
+        }
+
+        const ai = data.result || {};
+        const refId = ai.ref_id ? String(ai.ref_id).trim() : "";
+        if (refId && state.transactions.some((t) => t.ref_id === refId && t.id !== state.editingId)) {
+          state.duplicateWarning = true;
+        }
+
+        state.form = {
+          ...state.form,
+          type: ai.type === "income" ? "income" : "expense",
+          amount: ai.amount ? String(ai.amount) : "",
+          date: ai.date || getToday(),
+          time: ai.time || getNowTime(),
+          merchant: ai.merchant || "",
+          category: CATEGORIES.some((c) => c.name === ai.category) ? ai.category : "อื่นๆ",
+          ref_id: refId,
+        };
+      } catch (err) {
+        state.scanError = err.message;
+      } finally {
+        state.isScanning = false;
+        render();
+      }
+    }
+
+    function openNewModal(mode) {
+      state.editingId = null;
+      state.mode = mode;
+      state.previewImage = null;
+      state.scanError = "";
+      state.duplicateWarning = false;
+      state.form = {
+        type: "expense",
+        amount: "",
+        date: getToday(),
+        time: getNowTime(),
+        merchant: "",
+        category: "อาหาร",
+        ref_id: "",
+        note: "",
+      };
+      state.isModalOpen = true;
+      render();
+    }
+
+    function openEditModal(id) {
+      const tx = state.transactions.find((t) => t.id === id);
+      if (!tx) return;
+      state.editingId = tx.id;
+      state.mode = tx.slipImage ? "scan" : "manual";
+      state.previewImage = tx.slipImage || null;
+      state.scanError = "";
+      state.duplicateWarning = false;
+      state.form = {
+        type: tx.type,
+        amount: String(tx.amount),
+        date: tx.date,
+        time: tx.time || "",
+        merchant: tx.merchant,
+        category: tx.category,
+        ref_id: tx.ref_id || "",
+        note: tx.note || "",
+      };
+      state.isModalOpen = true;
+      render();
+    }
+
+    function saveForm() {
+      const num = parseFloat(state.form.amount);
+      if (isNaN(num) || num <= 0) {
+        alert("กรุณาระบุจำนวนเงินให้ถูกต้อง");
+        return;
+      }
+      const item = {
+        id: state.editingId || String(Date.now()),
+        ...state.form,
+        amount: num,
+        slipImage: state.previewImage || null,
+      };
+      if (state.editingId) {
+        state.transactions = state.transactions.map((t) => (t.id === state.editingId ? item : t));
+      } else {
+        state.transactions = [item, ...state.transactions];
+      }
+      saveStorage();
+      state.isModalOpen = false;
+      render();
+    }
+
+    function deleteTx(id) {
+      if (!confirm("ต้องการลบรายการนี้ใช่หรือไม่?")) return;
+      state.transactions = state.transactions.filter((t) => t.id !== id);
+      saveStorage();
+      state.isModalOpen = false;
+      render();
+    }
+
+    function exportCSV(filtered) {
+      const headers = ["วันที่", "เวลา", "ประเภท", "หมวดหมู่", "รายการ/ร้านค้า", "จำนวนเงิน", "เลขอ้างอิง", "หมายเหตุ"];
+      const rows = filtered.map((t) => [
+        t.date,
+        t.time || "",
+        t.type === "income" ? "รายรับ" : "รายจ่าย",
+        t.category,
+        `"${(t.merchant || "").replace(/"/g, '""')}"`,
+        t.type === "income" ? t.amount : -t.amount,
+        `"${t.ref_id || ""}"`,
+        `"${(t.note || "").replace(/"/g, '""')}"`,
+      ]);
+      const csv = "\uFEFF" + [headers.join(","), ...rows.map((r) => r.join(","))].join("\n");
+      const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `SmartSlip_${getToday()}.csv`;
+      a.click();
+    }
+
+    function esc(str) {
+      return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function render() {
+      let income = 0, expense = 0;
+      const catMap = {};
+      state.transactions.forEach((t) => {
+        if (t.type === "income") income += t.amount;
+        else {
+          expense += t.amount;
+          catMap[t.category] = (catMap[t.category] || 0) + t.amount;
+        }
+      });
+      const balance = income - expense;
+
+      const filtered = state.transactions
+        .filter((t) => (state.filterType === "all" ? true : t.type === state.filterType))
+        .filter((t) => (state.filterCategory === "all" ? true : t.category === state.filterCategory))
+        .filter((t) => {
+          if (!state.searchQuery) return true;
+          const q = state.searchQuery.toLowerCase();
+          return (t.merchant || "").toLowerCase().includes(q) || (t.ref_id || "").toLowerCase().includes(q);
+        })
+        .sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`));
+
+      document.getElementById("app").innerHTML = `
+        <header class="bg-white border-b border-slate-200 sticky top-0 z-20">
+          <div class="max-w-5xl mx-auto px-4 h-16 flex items-center justify-between">
+            <div>
+              <h1 class="font-bold text-slate-900">SmartSlip</h1>
+              <p class="text-xs text-slate-500">สแกนสลิป &amp; บันทึกรายรับรายจ่าย</p>
+            </div>
+            <div class="flex items-center gap-2">
+              <button id="btn-pin" class="px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-white hover:bg-slate-50">
+                ${state.pin ? "PIN แล้ว" : "ตั้ง PIN"}
+              </button>
+              <button id="btn-csv" class="px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-white hover:bg-slate-50">
+                CSV
+              </button>
+              <button id="btn-manual-top" class="hidden md:inline-flex px-3.5 py-2 text-xs font-semibold rounded-xl border border-slate-300 bg-white hover:bg-slate-50">
+                + กรอกเอง
+              </button>
+              <button id="btn-scan-top" class="hidden md:inline-flex px-4 py-2 text-xs font-semibold rounded-xl bg-indigo-600 text-white hover:bg-indigo-700">
+                สแกนสลิป AI
+              </button>
+            </div>
+          </div>
+        </header>
+
+        <main class="max-w-5xl mx-auto px-4 pt-6 space-y-5">
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div class="bg-slate-900 text-white p-5 rounded-2xl">
+              <p class="text-xs text-slate-300">ยอดคงเหลือสุทธิ</p>
+              <p class="text-3xl font-bold mt-1">฿${balance.toLocaleString("th-TH", { minimumFractionDigits: 2 })}</p>
+              <p class="text-xs text-slate-400 mt-2">ทั้งหมด ${state.transactions.length} รายการ</p>
+            </div>
+            <div class="bg-white p-5 rounded-2xl border border-slate-200">
+              <p class="text-xs text-slate-500">รายรับรวม</p>
+              <p class="text-2xl font-bold text-emerald-600 mt-1">+฿${income.toLocaleString("th-TH", { minimumFractionDigits: 2 })}</p>
+            </div>
+            <div class="bg-white p-5 rounded-2xl border border-slate-200">
+              <p class="text-xs text-slate-500">รายจ่ายรวม</p>
+              <p class="text-2xl font-bold text-rose-600 mt-1">-฿${expense.toLocaleString("th-TH", { minimumFractionDigits: 2 })}</p>
+            </div>
+          </div>
+
+          ${expense > 0 ? `
+            <div class="bg-white p-4 rounded-2xl border border-slate-200 space-y-3">
+              <div class="flex justify-between items-center">
+                <span class="text-xs font-semibold text-slate-700">สัดส่วนรายจ่ายตามหมวดหมู่</span>
+                ${state.filterCategory !== "all" ? `<button id="btn-clear-cat" class="text-xs text-indigo-600">ล้างตัวกรอง (${esc(state.filterCategory)})</button>` : ""}
+              </div>
+              <div class="h-2.5 rounded-full overflow-hidden flex bg-slate-100">
+                ${CATEGORIES.map((c) => {
+                  const v = catMap[c.name] || 0;
+                  const pct = (v / expense) * 100;
+                  return pct > 0 ? `<div style="width:${pct}%;background:${c.color}"></div>` : "";
+                }).join("")}
+              </div>
+              <div class="flex flex-wrap gap-1.5">
+                ${CATEGORIES.map((c) => {
+                  const v = catMap[c.name] || 0;
+                  if (v <= 0) return "";
+                  const active = state.filterCategory === c.name;
+                  return `<button data-cat="${esc(c.name)}" class="cat-filter-btn text-xs px-2.5 py-1 rounded-full border ${c.badge} ${active ? "ring-2 ring-indigo-500 font-semibold" : ""}">${esc(c.name)}: ฿${v.toLocaleString()}</button>`;
+                }).join("")}
+              </div>
+            </div>
+          ` : ""}
+
+          <div class="flex flex-col sm:flex-row gap-3 justify-between">
+            <div class="flex gap-1 bg-slate-200/80 p-1 rounded-xl w-fit">
+              ${[["all", "ทั้งหมด"], ["expense", "รายจ่าย"], ["income", "รายรับ"]].map(([k, lbl]) => `
+                <button data-ftype="${k}" class="ftype-btn px-3 py-1.5 rounded-lg text-xs font-medium ${state.filterType === k ? "bg-white text-slate-900 shadow-xs" : "text-slate-600"}">${lbl}</button>
+              `).join("")}
+            </div>
+            <input id="search-input" type="text" value="${esc(state.searchQuery)}" placeholder="ค้นหาร้านค้า หรือ Ref ID..." class="px-3.5 py-2 text-sm bg-white border border-slate-200 rounded-xl sm:w-64" />
+          </div>
+
+          <div class="bg-white rounded-2xl border border-slate-200 divide-y divide-slate-100">
+            ${filtered.length === 0 ? `
+              <div class="p-10 text-center text-slate-400 text-sm">ยังไม่มีรายการ — กด "สแกนสลิป AI" หรือ "กรอกเอง" เพื่อเริ่มบันทึก</div>
+            ` : filtered.map((tx) => {
+              const cat = CATEGORIES.find((c) => c.name === tx.category) || CATEGORIES[5];
+              return `
+                <div data-txid="${tx.id}" class="tx-row p-4 hover:bg-slate-50 cursor-pointer flex items-center justify-between gap-3">
+                  <div class="flex items-center gap-3 min-w-0">
+                    <div class="w-10 h-10 rounded-xl border flex items-center justify-center text-xs font-semibold shrink-0 ${cat.badge}">
+                      ${esc(tx.category.slice(0, 2))}
+                    </div>
+                    <div class="min-w-0">
+                      <div class="flex items-center gap-2">
+                        <p class="font-semibold text-sm text-slate-900 truncate">${esc(tx.merchant || tx.category)}</p>
+                        ${tx.slipImage ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-600 font-medium shrink-0">มีรูปสลิป</span>` : ""}
+                      </div>
+                      <p class="text-xs text-slate-400 mt-0.5">${esc(tx.date)} ${tx.time ? "• " + esc(tx.time) : ""} • ${esc(tx.category)}</p>
+                    </div>
+                  </div>
+                  <div class="text-right shrink-0">
+                    <p class="font-bold text-sm ${tx.type === "income" ? "text-emerald-600" : "text-slate-900"}">
+                      ${tx.type === "income" ? "+" : "-"}฿${tx.amount.toLocaleString("th-TH", { minimumFractionDigits: 2 })}
+                    </p>
+                    <p class="text-[11px] text-slate-400">ดู/แก้ไข</p>
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        </main>
+
+        <div class="md:hidden fixed bottom-4 inset-x-4 z-20 flex gap-2">
+          <button id="btn-manual-mob" class="flex-1 py-3.5 rounded-2xl bg-white border border-slate-300 text-slate-800 font-semibold text-sm shadow-lg">+ กรอกเอง</button>
+          <button id="btn-scan-mob" class="flex-[1.5] py-3.5 rounded-2xl bg-indigo-600 text-white font-semibold text-sm shadow-lg">สแกนสลิป AI</button>
+        </div>
+
+        ${state.isModalOpen ? `
+          <div class="fixed inset-0 z-40 bg-slate-900/60 flex items-center justify-center p-3 overflow-y-auto">
+            <div class="bg-white rounded-3xl w-full shadow-2xl overflow-hidden my-auto ${state.previewImage ? "max-w-4xl" : "max-w-lg"}">
+              <div class="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between">
+                <div class="flex gap-1.5 bg-slate-100 p-1 rounded-xl">
+                  <button id="mode-scan" type="button" class="px-3 py-1.5 rounded-lg text-xs font-semibold ${state.mode === "scan" ? "bg-white text-indigo-600 shadow-xs" : "text-slate-600"}">สแกนสลิป (AI)</button>
+                  <button id="mode-manual" type="button" class="px-3 py-1.5 rounded-lg text-xs font-semibold ${state.mode === "manual" ? "bg-white text-indigo-600 shadow-xs" : "text-slate-600"}">กรอกเอง (Manual)</button>
+                </div>
+                <button id="close-modal" type="button" class="px-2 py-1 text-sm text-slate-500">✕</button>
+              </div>
+
+              <div class="p-5 grid gap-6 ${state.previewImage ? "md:grid-cols-2" : "grid-cols-1"}">
+                ${(state.mode === "scan" || state.previewImage) ? `
+                  <div class="space-y-3 flex flex-col">
+                    ${state.previewImage ? `
+                      <div class="relative rounded-2xl border border-slate-200 bg-slate-900 min-h-[240px] max-h-[430px] flex items-center justify-center overflow-hidden">
+                        <img src="${state.previewImage}" alt="Slip" class="max-h-[410px] w-auto object-contain" />
+                        <div class="absolute bottom-3 inset-x-3 flex justify-between gap-2">
+                          <label class="px-3 py-1.5 rounded-xl bg-white/95 text-slate-800 text-xs font-semibold cursor-pointer shadow">
+                            เปลี่ยนรูป
+                            <input id="slip-file-input" type="file" accept="image/*" class="hidden" />
+                          </label>
+                          <button id="btn-zoom" type="button" class="px-3 py-1.5 rounded-xl bg-indigo-600 text-white text-xs font-semibold shadow">
+                            ซูมตรวจทาน
+                          </button>
+                        </div>
+                      </div>
+                    ` : `
+                      <label class="border-2 border-dashed border-indigo-200 hover:border-indigo-400 bg-indigo-50/40 rounded-2xl p-8 text-center cursor-pointer flex flex-col items-center justify-center min-h-[190px]">
+                        <p class="text-sm font-semibold text-slate-800">แตะเพื่อเลือกรูปสลิป หรือ ถ่ายรูปใบเสร็จ</p>
+                        <p class="text-xs text-slate-500 mt-1">รูปจะแสดงค้างไว้ด้านข้างเพื่อให้ตรวจทานคู่กับข้อมูล</p>
+                        <input id="slip-file-input" type="file" accept="image/*" class="hidden" />
+                      </label>
+                    `}
+                    ${state.isScanning ? `<div class="p-3 rounded-xl bg-indigo-50 text-indigo-700 text-xs font-medium">กำลังให้ Gemini AI อ่านข้อมูลจากรูป...</div>` : ""}
+                    ${state.scanError ? `<div class="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs">${esc(state.scanError)}</div>` : ""}
+                  </div>
+                ` : ""}
+
+                <div class="space-y-3.5">
+                  ${state.duplicateWarning ? `<div class="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs">พบเลขที่อ้างอิง (Ref ID) นี้ในระบบแล้ว โปรดตรวจทานว่าไม่ได้บันทึกซ้ำ</div>` : ""}
+
+                  <div class="grid grid-cols-2 gap-2">
+                    <button id="f-type-expense" type="button" class="py-2 rounded-xl text-xs font-semibold border ${state.form.type === "expense" ? "bg-rose-600 text-white border-rose-600" : "bg-white text-slate-600 border-slate-200"}">รายจ่าย (-)</button>
+                    <button id="f-type-income" type="button" class="py-2 rounded-xl text-xs font-semibold border ${state.form.type === "income" ? "bg-emerald-600 text-white border-emerald-600" : "bg-white text-slate-600 border-slate-200"}">รายรับ (+)</button>
+                  </div>
+
+                  <div>
+                    <label class="block text-xs text-slate-600 mb-1">จำนวนเงิน (บาท)</label>
+                    <input id="f-amount" type="number" step="0.01" value="${esc(state.form.amount)}" placeholder="0.00" class="w-full px-3.5 py-2 text-lg font-bold border border-slate-300 rounded-xl" />
+                  </div>
+
+                  <div>
+                    <label class="block text-xs text-slate-600 mb-1">รายการ / ร้านค้า / ผู้รับ-ผู้โอน</label>
+                    <input id="f-merchant" type="text" value="${esc(state.form.merchant)}" placeholder="เช่น ค่าอาหาร, 7-Eleven, โอนเข้า" class="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-xl" />
+                  </div>
+
+                  <div>
+                    <label class="block text-xs text-slate-600 mb-1">หมวดหมู่</label>
+                    <div class="flex flex-wrap gap-1.5">
+                      ${CATEGORIES.map((c) => `
+                        <button data-fcat="${esc(c.name)}" type="button" class="fcat-btn px-3 py-1.5 rounded-xl text-xs font-medium border ${state.form.category === c.name ? "bg-slate-900 text-white border-slate-900" : "bg-white text-slate-600 border-slate-200"}">${esc(c.name)}</button>
+                      `).join("")}
+                    </div>
+                  </div>
+
+                  <div class="grid grid-cols-2 gap-3">
+                    <div>
+                      <label class="block text-xs text-slate-600 mb-1">วันที่</label>
+                      <input id="f-date" type="date" value="${esc(state.form.date)}" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-xl" />
+                    </div>
+                    <div>
+                      <label class="block text-xs text-slate-600 mb-1">เวลา</label>
+                      <input id="f-time" type="time" value="${esc(state.form.time)}" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-xl" />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label class="block text-xs text-slate-600 mb-1">เลขที่อ้างอิงสลิป (Ref ID - ถ้ามี)</label>
+                    <input id="f-ref" type="text" value="${esc(state.form.ref_id)}" placeholder="ระบบดึงอัตโนมัติเพื่อกันสลิปซ้ำ" class="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-xl" />
+                  </div>
+
+                  <div class="pt-2 flex gap-2">
+                    ${state.editingId ? `<button id="btn-delete" type="button" class="px-4 py-2.5 rounded-xl border border-rose-200 text-rose-600 text-xs font-semibold">ลบ</button>` : ""}
+                    <button id="btn-save" type="button" class="flex-1 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold">
+                      ${state.editingId ? "บันทึกการแก้ไข" : "บันทึกรายการ"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        ` : ""}
+
+        ${state.zoomImage ? `
+          <div class="fixed inset-0 z-50 bg-black/90 flex flex-col">
+            <div class="p-4 flex items-center justify-between text-white">
+              <span class="text-sm">ตรวจทานสลิป (${Math.round(state.zoomScale * 100)}%)</span>
+              <div class="flex gap-2">
+                <button id="zoom-out" class="px-3 py-1.5 bg-white/15 rounded-lg text-sm">-</button>
+                <button id="zoom-in" class="px-3 py-1.5 bg-white/15 rounded-lg text-sm">+</button>
+                <button id="zoom-close" class="px-3 py-1.5 bg-white/15 rounded-lg text-sm">ปิด</button>
+              </div>
+            </div>
+            <div class="flex-1 overflow-auto flex items-center justify-center p-4">
+              <img src="${state.zoomImage}" style="transform:scale(${state.zoomScale})" class="max-h-full max-w-full object-contain transition-transform" />
+            </div>
+          </div>
+        ` : ""}
+
+        ${state.showPinModal ? `
+          <div class="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+            <div class="bg-white rounded-2xl max-w-sm w-full p-5 space-y-4">
+              <h3 class="font-bold text-slate-900">ตั้งรหัส PIN ใช้งาน AI</h3>
+              <p class="text-xs text-slate-500">กรอกรหัสเดียวกับ <code class="bg-slate-100 px-1 rounded">APP_ACCESS_PIN</code> ที่ตั้งไว้ใน Vercel</p>
+              <input id="pin-input" type="password" value="${esc(state.pin)}" placeholder="รหัส PIN" class="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl text-sm" />
+              <button id="pin-save" class="w-full py-2.5 rounded-xl bg-indigo-600 text-white text-sm font-semibold">บันทึก PIN</button>
+            </div>
+          </div>
+        ` : ""}
+      `;
+
+      // Bind events
+      const byId = (id) => document.getElementById(id);
+      if (byId("btn-pin")) byId("btn-pin").onclick = () => { state.showPinModal = true; render(); };
+      if (byId("pin-save")) byId("pin-save").onclick = () => {
+        state.pin = byId("pin-input").value;
+        localStorage.setItem("smartslip_pin_v2", state.pin);
+        state.showPinModal = false;
+        render();
+      };
+      if (byId("btn-csv")) byId("btn-csv").onclick = () => exportCSV(filtered);
+      if (byId("btn-manual-top")) byId("btn-manual-top").onclick = () => openNewModal("manual");
+      if (byId("btn-scan-top")) byId("btn-scan-top").onclick = () => openNewModal("scan");
+      if (byId("btn-manual-mob")) byId("btn-manual-mob").onclick = () => openNewModal("manual");
+      if (byId("btn-scan-mob")) byId("btn-scan-mob").onclick = () => openNewModal("scan");
+      if (byId("btn-clear-cat")) byId("btn-clear-cat").onclick = () => { state.filterCategory = "all"; render(); };
+
+      document.querySelectorAll(".cat-filter-btn").forEach((el) => {
+        el.onclick = () => {
+          const c = el.getAttribute("data-cat");
+          state.filterCategory = state.filterCategory === c ? "all" : c;
+          render();
+        };
+      });
+
+      document.querySelectorAll(".ftype-btn").forEach((el) => {
+        el.onclick = () => { state.filterType = el.getAttribute("data-ftype"); render(); };
+      });
+
+      if (byId("search-input")) byId("search-input").oninput = (e) => { state.searchQuery = e.target.value; render(); };
+
+      document.querySelectorAll(".tx-row").forEach((el) => {
+        el.onclick = () => openEditModal(el.getAttribute("data-txid"));
+      });
+
+      if (byId("close-modal")) byId("close-modal").onclick = () => { state.isModalOpen = false; render(); };
+      if (byId("mode-scan")) byId("mode-scan").onclick = () => { state.mode = "scan"; render(); };
+      if (byId("mode-manual")) byId("mode-manual").onclick = () => { state.mode = "manual"; render(); };
+      if (byId("slip-file-input")) byId("slip-file-input").onchange = (e) => handleImageUpload(e.target.files?.[0]);
+      if (byId("btn-zoom")) byId("btn-zoom").onclick = () => { state.zoomScale = 1; state.zoomImage = state.previewImage; render(); };
+      if (byId("zoom-in")) byId("zoom-in").onclick = () => { state.zoomScale = Math.min(3, state.zoomScale + 0.5); render(); };
+      if (byId("zoom-out")) byId("zoom-out").onclick = () => { state.zoomScale = Math.max(0.5, state.zoomScale - 0.5); render(); };
+      if (byId("zoom-close")) byId("zoom-close").onclick = () => { state.zoomImage = null; render(); };
+
+      const syncForm = () => {
+        if (byId("f-amount")) state.form.amount = byId("f-amount").value;
+        if (byId("f-merchant")) state.form.merchant = byId("f-merchant").value;
+        if (byId("f-date")) state.form.date = byId("f-date").value;
+        if (byId("f-time")) state.form.time = byId("f-time").value;
+        if (byId("f-ref")) state.form.ref_id = byId("f-ref").value;
+      };
+
+      if (byId("f-type-expense")) byId("f-type-expense").onclick = () => { syncForm(); state.form.type = "expense"; render(); };
+      if (byId("f-type-income")) byId("f-type-income").onclick = () => { syncForm(); state.form.type = "income"; render(); };
+
+      document.querySelectorAll(".fcat-btn").forEach((el) => {
+        el.onclick = () => { syncForm(); state.form.category = el.getAttribute("data-fcat"); render(); };
+      });
+
+      if (byId("btn-save")) byId("btn-save").onclick = () => { syncForm(); saveForm(); };
+      if (byId("btn-delete")) byId("btn-delete").onclick = () => deleteTx(state.editingId);
+    }
+
+    loadStorage();
+    render();
+  </script>
+</body>
+</html>
