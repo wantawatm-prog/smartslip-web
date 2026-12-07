@@ -15,10 +15,15 @@ export default async function handler(req, res) {
       return res.status(401).json({ error: "รหัส PIN สำหรับใช้งาน AI ไม่ถูกต้อง" });
     }
 
-    const { imageBase64, mimeType } = req.body || {};
+    const { imageBase64, mimeType, categories } = req.body || {};
     if (!imageBase64) {
       return res.status(400).json({ error: "ไม่พบข้อมูลรูปภาพ" });
     }
+
+    const categoryList =
+      Array.isArray(categories) && categories.length > 0
+        ? categories.join(", ")
+        : "อาหาร, เดินทาง, ช้อปปิ้ง, บิล/น้ำไฟ, รายรับ/เงินเดือน, อื่นๆ";
 
     const prompt = `วิเคราะห์รูปสลิปโอนเงินหรือใบเสร็จนี้ แล้วตอบกลับเป็น JSON เท่านั้น ห้ามมีข้อความอื่นปนเด็ดขาด:
 {
@@ -27,7 +32,7 @@ export default async function handler(req, res) {
   "date": "YYYY-MM-DD (แปลง พ.ศ. เป็น ค.ศ. เสมอ เช่น 2569 -> 2026 หากไม่พบให้ใช้วันที่ปัจจุบัน)",
   "time": "HH:MM (รูปแบบ 24 ชั่วโมง เช่น 14:30)",
   "merchant": "ชื่อร้านค้า หรือ ชื่อผู้รับโอน/ผู้โอน",
-  "category": "เลือก 1 ค่าที่เหมาะสมที่สุดจาก [อาหาร, เดินทาง, ช้อปปิ้ง, บิล/น้ำไฟ, รายรับ/เงินเดือน, อื่นๆ]",
+  "category": "เลือก 1 ค่าที่เหมาะสมที่สุดจาก [${categoryList}]",
   "ref_id": "เลขที่อ้างอิงสลิปหรือเลขที่ใบเสร็จ (หากไม่มีให้ใส่ค่าว่าง)"
 }`;
 
