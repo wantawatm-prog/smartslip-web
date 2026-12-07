@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SmartSlip | บันทึกรายรับรายจ่าย</title>
   <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   <link href="https://fonts.googleapis.com/css2?family=Prompt:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
   <style>
     body { font-family: 'Prompt', sans-serif; background-color: #f8fafc; color: #0f172a; }
@@ -34,11 +35,32 @@
 
     const getToday = () => new Date().toISOString().split("T")[0];
     const getNowTime = () => new Date().toTimeString().slice(0, 5);
+    const getCurrentMonth = () => new Date().toISOString().slice(0, 7);
+
+    function shiftMonth(ym, delta) {
+      const base = ym && /^\d{4}-\d{2}$/.test(ym) ? ym : getCurrentMonth();
+      const [y, m] = base.split("-").map(Number);
+      const d = new Date(Date.UTC(y, m - 1 + delta, 1));
+      return d.toISOString().slice(0, 7);
+    }
+
+    function formatMonthThai(ym) {
+      if (!ym || ym === "all") return "ทุกเดือน (ทั้งหมด)";
+      const [y, m] = ym.split("-").map(Number);
+      if (!y || !m) return ym;
+      const dt = new Date(Date.UTC(y, m - 1, 1));
+      const monthName = dt.toLocaleDateString("th-TH", { month: "long", timeZone: "UTC" });
+      return `${monthName} ${y + 543}`;
+    }
+
+    let cashflowChartInstance = null;
+    let categoryChartInstance = null;
 
     const state = {
       transactions: [],
       categories: DEFAULT_CATEGORIES.map((c) => ({ ...c })),
       pin: "",
+      selectedMonth: getCurrentMonth(),
       showPinModal: false,
       showCatModal: false,
       newCatName: "",
@@ -206,7 +228,9 @@
           date: ai.date || getToday(),
           time: ai.time || getNowTime(),
           merchant: ai.merchant || "",
-          category: matchedCat ? matchedCat.name : (state.categories.find((c) => c.name === "อื่นๆ")?.name || state.categories[0]?.name || "อื่นๆ"),
+          category: matchedCat
+            ? matchedCat.name
+            : (state.categories.find((c) => c.name === "อื่นๆ")?.name || state.categories[0]?.name || "อื่นๆ"),
           ref_id: refId,
         };
       } catch (err) {
@@ -225,10 +249,14 @@
       state.duplicateWarning = false;
       state.inlineAddCat = false;
       state.newCatName = "";
+      const defaultDate =
+        state.selectedMonth && state.selectedMonth !== "all"
+          ? (state.selectedMonth === getCurrentMonth() ? getToday() : `${state.selectedMonth}-01`)
+          : getToday();
       state.form = {
         type: "expense",
         amount: "",
-        date: getToday(),
+        date: defaultDate,
         time: getNowTime(),
         merchant: "",
         category: state.categories[0]?.name || "อาหาร",
@@ -280,6 +308,9 @@
       } else {
         state.transactions = [item, ...state.transactions];
       }
+      if (state.selectedMonth !== "all" && item.date && item.date.slice(0, 7) !== state.selectedMonth) {
+        state.selectedMonth = item.date.slice(0, 7);
+      }
       saveStorage();
       state.isModalOpen = false;
       render();
@@ -310,7 +341,8 @@
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `SmartSlip_${getToday()}.csv`;
+      const suffix = state.selectedMonth === "all" ? "All" : state.selectedMonth;
+      a.download = `SmartSlip_${suffix}_${getToday()}.csv`;
       a.click();
     }
 
@@ -333,10 +365,174 @@
       );
     }
 
+    function renderCharts(monthTx, catMap, expense) {
+      if (cashflowChartInstance) {
+        cashflowChartInstance.destroy();
+        cashflowChartInstance = null;
+      }
+      if (categoryChartInstance) {
+        categoryChartInstance.destroy();
+        categoryChartInstance = null;
+      }
+
+      const cfCanvas = document.getElementById("cashflow-chart");
+      if (cfCanvas && typeof Chart !== "undefined") {
+        let labels = [];
+        let incomeSeries = [];
+        let expenseSeries = [];
+
+        if (state.selectedMonth === "all") {
+          const monthBuckets = {};
+          monthTx.forEach((t) => {
+            const ym = (t.date || "").slice(0, 7) || "ไม่ระบุ";
+            if (!monthBuckets[ym]) monthBuckets[ym] = { income: 0, expense: 0 };
+            if (t.type === "income") monthBuckets[ym].income += t.amount;
+            else monthBuckets[ym].expense += t.amount;
+          });
+          labels = Object.keys(monthBuckets).sort();
+          incomeSeries = labels.map((k) => monthBuckets[k].income);
+          expenseSeries = labels.map((k) => monthBuckets[k].expense);
+        } else {
+          const [y, m] = state.selectedMonth.split("-").map(Number);
+          const daysInMonth = new Date(y, m, 0).getDate();
+          const incByDay = Array(daysInMonth).fill(0);
+          const expByDay = Array(daysInMonth).fill(0);
+
+          monthTx.forEach((t) => {
+            const day = parseInt((t.date || "").slice(8, 10), 10);
+            if (day >= 1 && day <= daysInMonth) {
+              if (t.type === "income") incByDay[day - 1] += t.amount;
+              else expByDay[day - 1] += t.amount;
+            }
+          });
+
+          labels = Array.from({ length: daysInMonth }, (_, idx) => `${idx + 1}`);
+          incomeSeries = incByDay;
+          expenseSeries = expByDay;
+        }
+
+        cashflowChartInstance = new Chart(cfCanvas, {
+          type: "bar",
+          data: {
+            labels,
+            datasets: [
+              {
+                label: "รายรับ",
+                data: incomeSeries,
+                backgroundColor: "#10b981",
+                borderRadius: 6,
+                maxBarThickness: 18,
+              },
+              {
+                label: "รายจ่าย",
+                data: expenseSeries,
+                backgroundColor: "#f43f5e",
+                borderRadius: 6,
+                maxBarThickness: 18,
+              },
+            ],
+          },
+          options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            interaction: { mode: "index", intersect: false },
+            plugins: {
+              legend: {
+                position: "top",
+                align: "end",
+                labels: { boxWidth: 10, usePointStyle: true, font: { family: "Prompt", size: 11 } },
+              },
+              tooltip: {
+                callbacks: {
+                  label: (ctx) => `${ctx.dataset.label}: ฿${Number(ctx.raw || 0).toLocaleString("th-TH", { minimumFractionDigits: 2 })}`,
+                },
+              },
+            },
+            scales: {
+              x: {
+                grid: { display: false },
+                ticks: { font: { family: "Prompt", size: 10 }, maxTicksLimit: 16 },
+              },
+              y: {
+                beginAtZero: true,
+                grid: { color: "#f1f5f9" },
+                ticks: {
+                  font: { family: "Prompt", size: 10 },
+                  callback: (v) => (v >= 1000 ? `${(v / 1000).toFixed(v % 1000 === 0 ? 0 : 1)}k` : v),
+                },
+              },
+            },
+          },
+        });
+      }
+
+      const catCanvas = document.getElementById("category-chart");
+      const activeEntries = Object.entries(catMap)
+        .filter(([, val]) => val > 0)
+        .sort((a, b) => b[1] - a[1]);
+
+      if (catCanvas && typeof Chart !== "undefined" && activeEntries.length > 0 && expense > 0) {
+        categoryChartInstance = new Chart(catCanvas, {
+          type: "doughnut",
+          data: {
+            labels: activeEntries.map(([name]) => name),
+            datasets: [
+              {
+                data: activeEntries.map(([, val]) => val),
+                backgroundColor: activeEntries.map(([name]) => getCatStyle(name).color),
+                borderWidth: 2,
+                borderColor: "#ffffff",
+                hoverOffset: 6,
+              },
+            ],
+          },
+          options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            cutout: "64%",
+            plugins: {
+              legend: { display: false },
+              tooltip: {
+                callbacks: {
+                  label: (ctx) => {
+                    const val = Number(ctx.raw || 0);
+                    const pct = ((val / expense) * 100).toFixed(1);
+                    return `${ctx.label}: ฿${val.toLocaleString("th-TH", { minimumFractionDigits: 2 })} (${pct}%)`;
+                  },
+                },
+              },
+            },
+            onClick: (_, elements) => {
+              if (elements && elements.length > 0) {
+                const idx = elements[0].index;
+                const clickedName = activeEntries[idx]?.[0];
+                if (clickedName) {
+                  state.filterCategory = state.filterCategory === clickedName ? "all" : clickedName;
+                  render();
+                }
+              }
+            },
+          },
+        });
+      }
+    }
+
     function render() {
+      const availableMonths = Array.from(
+        new Set([
+          getCurrentMonth(),
+          ...state.transactions.map((t) => (t.date || "").slice(0, 7)).filter((ym) => /^\d{4}-\d{2}$/.test(ym)),
+        ])
+      ).sort();
+
+      const monthTx =
+        state.selectedMonth === "all"
+          ? state.transactions
+          : state.transactions.filter((t) => (t.date || "").slice(0, 7) === state.selectedMonth);
+
       let income = 0, expense = 0;
       const catMap = {};
-      state.transactions.forEach((t) => {
+      monthTx.forEach((t) => {
         if (t.type === "income") income += t.amount;
         else {
           expense += t.amount;
@@ -345,7 +541,24 @@
       });
       const balance = income - expense;
 
-      const filtered = state.transactions
+      // Compare with previous month when a specific month is selected
+      let prevDiffText = "";
+      if (state.selectedMonth !== "all") {
+        const prevYm = shiftMonth(state.selectedMonth, -1);
+        const prevTx = state.transactions.filter((t) => (t.date || "").slice(0, 7) === prevYm);
+        const prevExp = prevTx.filter((t) => t.type !== "income").reduce((s, t) => s + t.amount, 0);
+        if (prevExp > 0) {
+          const diffPct = (((expense - prevExp) / prevExp) * 100).toFixed(0);
+          prevDiffText =
+            Number(diffPct) > 0
+              ? `รายจ่ายสูงกว่าเดือนก่อน +${diffPct}%`
+              : Number(diffPct) < 0
+              ? `รายจ่ายลดลงจากเดือนก่อน ${diffPct}%`
+              : `รายจ่ายเท่าเดือนก่อน`;
+        }
+      }
+
+      const filtered = monthTx
         .filter((t) => (state.filterType === "all" ? true : t.type === state.filterType))
         .filter((t) => (state.filterCategory === "all" ? true : t.category === state.filterCategory))
         .filter((t) => {
@@ -355,9 +568,9 @@
         })
         .sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`));
 
-      const allExpenseCatNames = Array.from(
-        new Set([...state.categories.map((c) => c.name), ...Object.keys(catMap)])
-      );
+      const sortedExpenseCats = Object.entries(catMap)
+        .filter(([, v]) => v > 0)
+        .sort((a, b) => b[1] - a[1]);
 
       document.getElementById("app").innerHTML = `
         <header class="bg-white border-b border-slate-200 sticky top-0 z-20">
@@ -386,49 +599,120 @@
           </div>
         </header>
 
-        <main class="max-w-5xl mx-auto px-4 pt-6 space-y-5">
+        <main class="max-w-5xl mx-auto px-4 pt-5 space-y-5">
+          <!-- Interactive Month Selector Bar -->
+          <div class="bg-white p-3 rounded-2xl border border-slate-200 flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-1.5">
+              ${state.selectedMonth !== "all" ? `
+                <button id="btn-prev-month" type="button" class="px-2.5 py-1.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold">‹</button>
+              ` : ""}
+              <select id="month-select" class="px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs sm:text-sm font-semibold text-slate-800">
+                <option value="all" ${state.selectedMonth === "all" ? "selected" : ""}>ทุกเดือน (ทั้งหมด)</option>
+                ${availableMonths.map((ym) => `
+                  <option value="${ym}" ${state.selectedMonth === ym ? "selected" : ""}>${esc(formatMonthThai(ym))}</option>
+                `).join("")}
+              </select>
+              ${state.selectedMonth !== "all" ? `
+                <button id="btn-next-month" type="button" class="px-2.5 py-1.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold">›</button>
+              ` : ""}
+            </div>
+
+            <div class="flex items-center gap-2">
+              ${prevDiffText ? `<span class="text-xs text-slate-500 hidden sm:inline">${esc(prevDiffText)}</span>` : ""}
+              <button id="btn-this-month" type="button" class="px-3 py-1.5 rounded-xl text-xs font-medium border ${state.selectedMonth === getCurrentMonth() ? "bg-indigo-50 text-indigo-700 border-indigo-200" : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"}">
+                เดือนปัจจุบัน
+              </button>
+            </div>
+          </div>
+
+          <!-- Summary Cards -->
           <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div class="bg-slate-900 text-white p-5 rounded-2xl">
-              <p class="text-xs text-slate-300">ยอดคงเหลือสุทธิ</p>
+              <p class="text-xs text-slate-300">ยอดคงเหลือ (${esc(formatMonthThai(state.selectedMonth))})</p>
               <p class="text-3xl font-bold mt-1">฿${balance.toLocaleString("th-TH", { minimumFractionDigits: 2 })}</p>
-              <p class="text-xs text-slate-400 mt-2">ทั้งหมด ${state.transactions.length} รายการ</p>
+              <p class="text-xs text-slate-400 mt-2">${monthTx.length} รายการในช่วงที่เลือก</p>
             </div>
             <div class="bg-white p-5 rounded-2xl border border-slate-200">
               <p class="text-xs text-slate-500">รายรับรวม</p>
               <p class="text-2xl font-bold text-emerald-600 mt-1">+฿${income.toLocaleString("th-TH", { minimumFractionDigits: 2 })}</p>
+              <p class="text-xs text-slate-400 mt-2">สัดส่วนรายรับ ${income + expense > 0 ? Math.round((income / (income + expense)) * 100) : 0}% ของกระแสเงิน</p>
             </div>
             <div class="bg-white p-5 rounded-2xl border border-slate-200">
               <p class="text-xs text-slate-500">รายจ่ายรวม</p>
               <p class="text-2xl font-bold text-rose-600 mt-1">-฿${expense.toLocaleString("th-TH", { minimumFractionDigits: 2 })}</p>
+              <p class="text-xs text-slate-400 mt-2">${prevDiffText || `สัดส่วนรายจ่าย ${income + expense > 0 ? Math.round((expense / (income + expense)) * 100) : 0}% ของกระแสเงิน`}</p>
             </div>
           </div>
 
-          ${expense > 0 ? `
-            <div class="bg-white p-4 rounded-2xl border border-slate-200 space-y-3">
-              <div class="flex justify-between items-center">
-                <span class="text-xs font-semibold text-slate-700">สัดส่วนรายจ่ายตามหมวดหมู่</span>
-                ${state.filterCategory !== "all" ? `<button id="btn-clear-cat" class="text-xs text-indigo-600">ล้างตัวกรอง (${esc(state.filterCategory)})</button>` : ""}
+          <!-- Clear Charts Section -->
+          <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <!-- Cashflow Bar Chart -->
+            <div class="lg:col-span-7 bg-white p-5 rounded-2xl border border-slate-200 flex flex-col">
+              <div class="flex items-center justify-between mb-3">
+                <div>
+                  <h2 class="text-sm font-bold text-slate-800">รายรับ vs รายจ่าย</h2>
+                  <p class="text-xs text-slate-400">${state.selectedMonth === "all" ? "เปรียบเทียบรายเดือน" : `รายวันใน${formatMonthThai(state.selectedMonth)}`}</p>
+                </div>
+                <div class="text-right text-xs">
+                  <span class="text-emerald-600 font-semibold">+฿${income.toLocaleString("th-TH", { maximumFractionDigits: 0 })}</span>
+                  <span class="text-slate-300 mx-1">/</span>
+                  <span class="text-rose-600 font-semibold">-฿${expense.toLocaleString("th-TH", { maximumFractionDigits: 0 })}</span>
+                </div>
               </div>
-              <div class="h-2.5 rounded-full overflow-hidden flex bg-slate-100">
-                ${allExpenseCatNames.map((name) => {
-                  const c = getCatStyle(name);
-                  const v = catMap[name] || 0;
-                  const pct = (v / expense) * 100;
-                  return pct > 0 ? `<div style="width:${pct}%;background:${c.color}"></div>` : "";
-                }).join("")}
-              </div>
-              <div class="flex flex-wrap gap-1.5">
-                ${allExpenseCatNames.map((name) => {
-                  const c = getCatStyle(name);
-                  const v = catMap[name] || 0;
-                  if (v <= 0) return "";
-                  const active = state.filterCategory === name;
-                  return `<button data-cat="${esc(name)}" class="cat-filter-btn text-xs px-2.5 py-1 rounded-full border ${c.badge} ${active ? "ring-2 ring-indigo-500 font-semibold" : ""}">${esc(name)}: ฿${v.toLocaleString()}</button>`;
-                }).join("")}
+              <div class="relative h-56 w-full flex-1">
+                <canvas id="cashflow-chart"></canvas>
               </div>
             </div>
-          ` : ""}
 
+            <!-- Category Donut & Legend -->
+            <div class="lg:col-span-5 bg-white p-5 rounded-2xl border border-slate-200 flex flex-col justify-between">
+              <div class="flex items-center justify-between mb-2">
+                <div>
+                  <h2 class="text-sm font-bold text-slate-800">สัดส่วนรายจ่ายตามหมวด</h2>
+                  <p class="text-xs text-slate-400">แตะหมวดเพื่อกรองรายการ</p>
+                </div>
+                ${state.filterCategory !== "all" ? `
+                  <button id="btn-clear-cat" type="button" class="text-xs font-semibold text-indigo-600 hover:underline">ล้างตัวกรอง</button>
+                ` : ""}
+              </div>
+
+              ${expense > 0 && sortedExpenseCats.length > 0 ? `
+                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2 gap-3 items-center my-auto">
+                  <div class="relative h-44 w-full">
+                    <canvas id="category-chart"></canvas>
+                    <div class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center">
+                      <span class="text-[10px] text-slate-400">จ่ายรวม</span>
+                      <span class="text-xs font-bold text-slate-800">฿${expense.toLocaleString("th-TH", { maximumFractionDigits: 0 })}</span>
+                    </div>
+                  </div>
+                  <div class="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                    ${sortedExpenseCats.map(([name, val]) => {
+                      const c = getCatStyle(name);
+                      const pct = ((val / expense) * 100).toFixed(0);
+                      const active = state.filterCategory === name;
+                      return `
+                        <button data-cat="${esc(name)}" type="button" class="cat-filter-btn w-full flex items-center justify-between text-left px-2.5 py-1.5 rounded-xl border text-xs transition ${active ? "bg-indigo-50 border-indigo-300 font-semibold" : "bg-slate-50/60 border-slate-100 hover:bg-slate-100"}">
+                          <span class="flex items-center gap-2 min-w-0">
+                            <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:${c.color}"></span>
+                            <span class="truncate text-slate-700">${esc(name)}</span>
+                          </span>
+                          <span class="shrink-0 ml-2 text-slate-800 font-medium">
+                            ฿${val.toLocaleString("th-TH", { maximumFractionDigits: 0 })} <span class="text-slate-400">(${pct}%)</span>
+                          </span>
+                        </button>
+                      `;
+                    }).join("")}
+                  </div>
+                </div>
+              ` : `
+                <div class="h-44 flex items-center justify-center text-xs text-slate-400 text-center">
+                  ยังไม่มีข้อมูลรายจ่ายใน${esc(formatMonthThai(state.selectedMonth))}
+                </div>
+              `}
+            </div>
+          </div>
+
+          <!-- Filters & Search -->
           <div class="flex flex-col sm:flex-row gap-3 justify-between">
             <div class="flex gap-1 bg-slate-200/80 p-1 rounded-xl w-fit">
               ${[["all", "ทั้งหมด"], ["expense", "รายจ่าย"], ["income", "รายรับ"]].map(([k, lbl]) => `
@@ -441,9 +725,10 @@
             </div>
           </div>
 
+          <!-- Transaction List -->
           <div class="bg-white rounded-2xl border border-slate-200 divide-y divide-slate-100">
             ${filtered.length === 0 ? `
-              <div class="p-10 text-center text-slate-400 text-sm">ยังไม่มีรายการ — กด "สแกนสลิป AI" หรือ "กรอกเอง" เพื่อเริ่มบันทึก</div>
+              <div class="p-10 text-center text-slate-400 text-sm">ไม่มีรายการใน${esc(formatMonthThai(state.selectedMonth))} — กด "สแกนสลิป AI" หรือ "กรอกเอง" เพื่อเริ่มบันทึก</div>
             ` : filtered.map((tx) => {
               const cat = getCatStyle(tx.category);
               return `
@@ -545,7 +830,7 @@
                     ${state.inlineAddCat ? `
                       <div class="p-2.5 mb-2 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-2">
                         <div class="flex gap-2">
-                          <input id="inline-cat-name" type="text" value="${esc(state.newCatName)}" placeholder="ชื่อหมวดหมู่ใหม่ เช่น ค่าคอนโด, กาแฟ" class="flex-1 px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg" />
+                          <input id="inline-cat-name" type="text" value="${esc(state.newCatName)}" placeholder="ชื่อหมวดหมู่ใหม่ เช่น ค่าเช่า, ฟิตเนส" class="flex-1 px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg" />
                           <button id="btn-inline-cat-save" type="button" class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold">เพิ่ม</button>
                         </div>
                         <div class="flex items-center gap-1.5">
@@ -658,7 +943,39 @@
         ` : ""}
       `;
 
+      renderCharts(monthTx, catMap, expense);
+
       const byId = (id) => document.getElementById(id);
+
+      if (byId("month-select")) {
+        byId("month-select").onchange = (e) => {
+          state.selectedMonth = e.target.value;
+          state.filterCategory = "all";
+          render();
+        };
+      }
+      if (byId("btn-prev-month")) {
+        byId("btn-prev-month").onclick = () => {
+          state.selectedMonth = shiftMonth(state.selectedMonth, -1);
+          state.filterCategory = "all";
+          render();
+        };
+      }
+      if (byId("btn-next-month")) {
+        byId("btn-next-month").onclick = () => {
+          state.selectedMonth = shiftMonth(state.selectedMonth, 1);
+          state.filterCategory = "all";
+          render();
+        };
+      }
+      if (byId("btn-this-month")) {
+        byId("btn-this-month").onclick = () => {
+          state.selectedMonth = getCurrentMonth();
+          state.filterCategory = "all";
+          render();
+        };
+      }
+
       if (byId("btn-cats")) byId("btn-cats").onclick = () => { state.newCatName = ""; state.showCatModal = true; render(); };
       if (byId("cat-modal-close")) byId("cat-modal-close").onclick = () => { state.showCatModal = false; render(); };
       if (byId("modal-cat-name")) byId("modal-cat-name").oninput = (e) => { state.newCatName = e.target.value; };
