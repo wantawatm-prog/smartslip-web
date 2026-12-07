@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SmartSlip | บันทึกรายรับรายจ่าย</title>
+  <title>SmartSlip | บันทึกรายรับรายจ่าย & วางแผนการออม</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   <link href="https://fonts.googleapis.com/css2?family=Prompt:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
@@ -59,10 +59,23 @@
     const state = {
       transactions: [],
       categories: DEFAULT_CATEGORIES.map((c) => ({ ...c })),
+      plan: {
+        savingsMode: "amount", // "amount" | "percent"
+        savingsValue: 0,
+        savingsGoalName: "เป้าหมายการออมประจำเดือน",
+        budgets: {}, // { [categoryName]: number }
+      },
       pin: "",
       selectedMonth: getCurrentMonth(),
       showPinModal: false,
       showCatModal: false,
+      showPlanModal: false,
+      planDraft: {
+        savingsMode: "amount",
+        savingsValue: "",
+        savingsGoalName: "",
+        budgets: {},
+      },
       newCatName: "",
       newCatColor: "#06b6d4",
       inlineAddCat: false,
@@ -95,12 +108,24 @@
         const tx = localStorage.getItem("smartslip_tx_v2");
         const pin = localStorage.getItem("smartslip_pin_v2");
         const cats = localStorage.getItem("smartslip_cats_v2");
+        const plan = localStorage.getItem("smartslip_plan_v1");
         if (tx) state.transactions = JSON.parse(tx);
         if (pin) state.pin = pin;
         if (cats) {
           const parsedCats = JSON.parse(cats);
           if (Array.isArray(parsedCats) && parsedCats.length > 0) {
             state.categories = parsedCats;
+          }
+        }
+        if (plan) {
+          const parsedPlan = JSON.parse(plan);
+          if (parsedPlan && typeof parsedPlan === "object") {
+            state.plan = {
+              savingsMode: parsedPlan.savingsMode === "percent" ? "percent" : "amount",
+              savingsValue: Number(parsedPlan.savingsValue) || 0,
+              savingsGoalName: parsedPlan.savingsGoalName || "เป้าหมายการออมประจำเดือน",
+              budgets: parsedPlan.budgets && typeof parsedPlan.budgets === "object" ? parsedPlan.budgets : {},
+            };
           }
         }
       } catch (e) {}
@@ -118,6 +143,23 @@
       try {
         localStorage.setItem("smartslip_cats_v2", JSON.stringify(state.categories));
       } catch (e) {}
+    }
+
+    function savePlan() {
+      try {
+        localStorage.setItem("smartslip_plan_v1", JSON.stringify(state.plan));
+      } catch (e) {}
+    }
+
+    function openPlanModal() {
+      state.planDraft = {
+        savingsMode: state.plan.savingsMode || "amount",
+        savingsValue: state.plan.savingsValue ? String(state.plan.savingsValue) : "",
+        savingsGoalName: state.plan.savingsGoalName || "เป้าหมายการออมประจำเดือน",
+        budgets: { ...(state.plan.budgets || {}) },
+      };
+      state.showPlanModal = true;
+      render();
     }
 
     function addCategory(name, colorHex) {
@@ -150,6 +192,10 @@
       state.categories = state.categories.filter((c) => c.name !== name);
       if (state.filterCategory === name) state.filterCategory = "all";
       if (state.form.category === name) state.form.category = "อื่นๆ";
+      if (state.plan.budgets && state.plan.budgets[name]) {
+        delete state.plan.budgets[name];
+        savePlan();
+      }
       saveCategories();
       render();
     }
@@ -525,6 +571,8 @@
         ])
       ).sort();
 
+      const monthCount = state.selectedMonth === "all" ? Math.max(1, availableMonths.length) : 1;
+
       const monthTx =
         state.selectedMonth === "all"
           ? state.transactions
@@ -541,7 +589,39 @@
       });
       const balance = income - expense;
 
-      // Compare with previous month when a specific month is selected
+      // Savings plan calculations
+      const rawSavingsVal = Number(state.plan.savingsValue) || 0;
+      const targetSavings =
+        state.plan.savingsMode === "percent"
+          ? (income * rawSavingsVal) / 100
+          : rawSavingsVal * monthCount;
+      const actualSavings = Math.max(0, balance);
+      const savingsPct = targetSavings > 0 ? Math.min(100, (actualSavings / targetSavings) * 100) : 0;
+      const savingsDiff = balance - targetSavings;
+
+      // Category budgets calculations
+      const budgetItems = Object.entries(state.plan.budgets || {})
+        .map(([catName, monthlyLimit]) => {
+          const limit = (Number(monthlyLimit) || 0) * monthCount;
+          if (limit <= 0) return null;
+          const spent = catMap[catName] || 0;
+          const pct = (spent / limit) * 100;
+          return {
+            catName,
+            limit,
+            spent,
+            remaining: limit - spent,
+            pct,
+          };
+        })
+        .filter(Boolean)
+        .sort((a, b) => b.pct - a.pct);
+
+      const totalBudgetLimit = budgetItems.reduce((s, b) => s + b.limit, 0);
+      const totalBudgetSpent = budgetItems.reduce((s, b) => s + b.spent, 0);
+      const hasAnyPlan = targetSavings > 0 || budgetItems.length > 0;
+
+      // Compare with previous month
       let prevDiffText = "";
       if (state.selectedMonth !== "all") {
         const prevYm = shiftMonth(state.selectedMonth, -1);
@@ -572,18 +652,23 @@
         .filter(([, v]) => v > 0)
         .sort((a, b) => b[1] - a[1]);
 
+      const expenseCategoriesList = state.categories.filter((c) => c.name !== "รายรับ/เงินเดือน");
+
       document.getElementById("app").innerHTML = `
         <header class="bg-white border-b border-slate-200 sticky top-0 z-20">
-          <div class="max-w-5xl mx-auto px-4 h-16 flex items-center justify-between">
-            <div>
-              <h1 class="font-bold text-slate-900">SmartSlip</h1>
-              <p class="text-xs text-slate-500">สแกนสลิป &amp; บันทึกรายรับรายจ่าย</p>
+          <div class="max-w-5xl mx-auto px-4 h-16 flex items-center justify-between gap-2">
+            <div class="min-w-0">
+              <h1 class="font-bold text-slate-900 truncate">SmartSlip</h1>
+              <p class="text-xs text-slate-500 truncate">สแกนสลิป &amp; วางแผนงบและเงินออม</p>
             </div>
-            <div class="flex items-center gap-2">
-              <button id="btn-cats" class="px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-white hover:bg-slate-50">
+            <div class="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <button id="btn-plan" class="px-2.5 sm:px-3 py-2 text-xs font-semibold rounded-xl border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100">
+                แผนงบ &amp; ออม
+              </button>
+              <button id="btn-cats" class="px-2.5 sm:px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-white hover:bg-slate-50">
                 หมวดหมู่
               </button>
-              <button id="btn-pin" class="px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-white hover:bg-slate-50">
+              <button id="btn-pin" class="px-2.5 sm:px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-white hover:bg-slate-50">
                 ${state.pin ? "PIN แล้ว" : "ตั้ง PIN"}
               </button>
               <button id="btn-csv" class="hidden sm:inline-flex px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-white hover:bg-slate-50">
@@ -628,7 +713,7 @@
           <!-- Summary Cards -->
           <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div class="bg-slate-900 text-white p-5 rounded-2xl">
-              <p class="text-xs text-slate-300">ยอดคงเหลือ (${esc(formatMonthThai(state.selectedMonth))})</p>
+              <p class="text-xs text-slate-300">ยอดคงเหลือสุทธิ (${esc(formatMonthThai(state.selectedMonth))})</p>
               <p class="text-3xl font-bold mt-1">฿${balance.toLocaleString("th-TH", { minimumFractionDigits: 2 })}</p>
               <p class="text-xs text-slate-400 mt-2">${monthTx.length} รายการในช่วงที่เลือก</p>
             </div>
@@ -642,6 +727,122 @@
               <p class="text-2xl font-bold text-rose-600 mt-1">-฿${expense.toLocaleString("th-TH", { minimumFractionDigits: 2 })}</p>
               <p class="text-xs text-slate-400 mt-2">${prevDiffText || `สัดส่วนรายจ่าย ${income + expense > 0 ? Math.round((expense / (income + expense)) * 100) : 0}% ของกระแสเงิน`}</p>
             </div>
+          </div>
+
+          <!-- Savings Plan & Category Budget Tracker Section -->
+          <div class="bg-white p-5 rounded-2xl border border-slate-200 space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 class="text-sm font-bold text-slate-800">แผนการออม &amp; คุมงบรายหมวด (${esc(formatMonthThai(state.selectedMonth))})</h2>
+                <p class="text-xs text-slate-400">ติดตามเงินออมสุทธิและงบใช้จ่ายรายหมวดเทียบกับแผนที่ตั้งไว้</p>
+              </div>
+              <button id="btn-plan-card" type="button" class="px-3 py-1.5 rounded-xl text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700">
+                ${hasAnyPlan ? "แก้ไขแผนงบ/ออม" : "+ ตั้งเป้าหมายงบ & การออม"}
+              </button>
+            </div>
+
+            ${!hasAnyPlan ? `
+              <div class="p-6 rounded-2xl bg-slate-50 border border-dashed border-slate-200 text-center space-y-2">
+                <p class="text-sm font-medium text-slate-700">ยังไม่ได้ตั้งเป้าหมายการออมหรืองบประมาณรายหมวด</p>
+                <p class="text-xs text-slate-500">กดปุ่ม "ตั้งเป้าหมายงบ &amp; การออม" เพื่อกำหนดเป้าเงินออมต่อเดือนและเพดานงบแต่ละหมวดหมู่</p>
+              </div>
+            ` : `
+              <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                <!-- Savings Target Card -->
+                <div class="lg:col-span-5 p-4 rounded-2xl border ${targetSavings > 0 ? (savingsDiff >= 0 ? "bg-emerald-50/50 border-emerald-200" : "bg-amber-50/50 border-amber-200") : "bg-slate-50 border-slate-200"} flex flex-col justify-between space-y-3">
+                  <div>
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-xs font-bold text-slate-800">${esc(state.plan.savingsGoalName || "เป้าหมายการออม")}</span>
+                      ${targetSavings > 0 ? `
+                        <span class="text-[11px] px-2 py-0.5 rounded-full font-semibold ${savingsDiff >= 0 ? "bg-emerald-100 text-emerald-700" : "bg-amber-100 text-amber-800"}">
+                          ${savingsDiff >= 0 ? "ถึงเป้าแล้ว" : `ขาดอีก ฿${Math.abs(savingsDiff).toLocaleString("th-TH", { maximumFractionDigits: 0 })}`}
+                        </span>
+                      ` : ""}
+                    </div>
+
+                    ${targetSavings > 0 ? `
+                      <div class="mt-3 flex items-baseline justify-between">
+                        <div>
+                          <p class="text-[11px] text-slate-500">ออมได้จริงสุทธิ (รายรับ - รายจ่าย)</p>
+                          <p class="text-xl font-bold ${balance >= 0 ? "text-emerald-700" : "text-rose-600"}">
+                            ฿${balance.toLocaleString("th-TH", { minimumFractionDigits: 2 })}
+                          </p>
+                        </div>
+                        <div class="text-right">
+                          <p class="text-[11px] text-slate-500">
+                            เป้าออม ${state.plan.savingsMode === "percent" ? `(${rawSavingsVal}% ของรายรับ)` : ""}
+                          </p>
+                          <p class="text-sm font-bold text-slate-800">
+                            ฿${targetSavings.toLocaleString("th-TH", { minimumFractionDigits: 2 })}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div class="mt-3 space-y-1">
+                        <div class="h-3 w-full rounded-full bg-white border border-slate-200 overflow-hidden">
+                          <div class="h-full transition-all ${savingsDiff >= 0 ? "bg-emerald-500" : "bg-amber-500"}" style="width:${savingsPct}%"></div>
+                        </div>
+                        <div class="flex justify-between text-[11px] text-slate-500">
+                          <span>ความคืบหน้า ${savingsPct.toFixed(0)}%</span>
+                          <span>${savingsDiff >= 0 ? `เกินเป้า +฿${savingsDiff.toLocaleString("th-TH", { maximumFractionDigits: 0 })}` : "คุมรายจ่ายเพิ่มเพื่อถึงเป้า"}</span>
+                        </div>
+                      </div>
+                    ` : `
+                      <p class="text-xs text-slate-500 mt-3">ยังไม่ได้กำหนดเป้าออมรายเดือน (กด "แก้ไขแผนงบ/ออม" เพื่อตั้งเป้าออมเป็นบาทหรือ % ของรายรับ)</p>
+                    `}
+                  </div>
+                </div>
+
+                <!-- Category Budgets Progress List -->
+                <div class="lg:col-span-7 p-4 rounded-2xl bg-slate-50/70 border border-slate-200 space-y-3">
+                  <div class="flex items-center justify-between">
+                    <span class="text-xs font-bold text-slate-800">งบประมาณรายจ่ายตามหมวด</span>
+                    ${totalBudgetLimit > 0 ? `
+                      <span class="text-xs text-slate-600">
+                        ใช้ไป <strong class="${totalBudgetSpent > totalBudgetLimit ? "text-rose-600" : "text-slate-900"}">฿${totalBudgetSpent.toLocaleString("th-TH", { maximumFractionDigits: 0 })}</strong> / ฿${totalBudgetLimit.toLocaleString("th-TH", { maximumFractionDigits: 0 })}
+                      </span>
+                    ` : ""}
+                  </div>
+
+                  ${budgetItems.length === 0 ? `
+                    <p class="text-xs text-slate-500 py-4 text-center">ยังไม่ได้ตั้งเพดานงบรายหมวด</p>
+                  ` : `
+                    <div class="space-y-2.5 max-h-56 overflow-y-auto pr-1">
+                      ${budgetItems.map((b) => {
+                        const isOver = b.pct > 100;
+                        const isWarn = b.pct >= 80 && b.pct <= 100;
+                        const barColor = isOver ? "bg-rose-500" : isWarn ? "bg-amber-500" : "bg-emerald-500";
+                        const barWidth = Math.min(100, b.pct);
+                        const active = state.filterCategory === b.catName;
+                        return `
+                          <div data-cat="${esc(b.catName)}" class="cat-filter-btn cursor-pointer p-2.5 rounded-xl bg-white border transition ${active ? "border-indigo-400 ring-1 ring-indigo-300" : "border-slate-200/80 hover:border-slate-300"}">
+                            <div class="flex items-center justify-between text-xs mb-1">
+                              <span class="font-semibold text-slate-800 flex items-center gap-1.5">
+                                <span class="w-2 h-2 rounded-full" style="background:${getCatStyle(b.catName).color}"></span>
+                                ${esc(b.catName)}
+                              </span>
+                              <span class="text-slate-600">
+                                <strong class="${isOver ? "text-rose-600" : isWarn ? "text-amber-700" : "text-slate-900"}">฿${b.spent.toLocaleString("th-TH", { maximumFractionDigits: 0 })}</strong> / ฿${b.limit.toLocaleString("th-TH", { maximumFractionDigits: 0 })}
+                                <span class="ml-1 text-[11px] font-semibold ${isOver ? "text-rose-600" : isWarn ? "text-amber-600" : "text-emerald-600"}">(${b.pct.toFixed(0)}%)</span>
+                              </span>
+                            </div>
+                            <div class="h-2 w-full rounded-full bg-slate-100 overflow-hidden">
+                              <div class="h-full ${barColor}" style="width:${barWidth}%"></div>
+                            </div>
+                            <div class="flex justify-between text-[11px] mt-1">
+                              <span class="${isOver ? "text-rose-600 font-medium" : "text-slate-400"}">
+                                ${isOver ? `เกินงบ ฿${Math.abs(b.remaining).toLocaleString("th-TH", { maximumFractionDigits: 0 })}` : `คงเหลืองบ ฿${b.remaining.toLocaleString("th-TH", { maximumFractionDigits: 0 })}`}
+                              </span>
+                              <span class="text-slate-400">แตะเพื่อกรองรายการ</span>
+                            </div>
+                          </div>
+                        `;
+                      }).join("")}
+                    </div>
+                  `}
+                </div>
+              </div>
+            `}
           </div>
 
           <!-- Clear Charts Section -->
@@ -672,7 +873,7 @@
                   <p class="text-xs text-slate-400">แตะหมวดเพื่อกรองรายการ</p>
                 </div>
                 ${state.filterCategory !== "all" ? `
-                  <button id="btn-clear-cat" type="button" class="text-xs font-semibold text-indigo-600 hover:underline">ล้างตัวกรอง</button>
+                  <button id="btn-clear-cat" type="button" class="text-xs font-semibold text-indigo-600 hover:underline">ล้างตัวกรอง (${esc(state.filterCategory)})</button>
                 ` : ""}
               </div>
 
@@ -761,6 +962,75 @@
           <button id="btn-manual-mob" class="flex-1 py-3.5 rounded-2xl bg-white border border-slate-300 text-slate-800 font-semibold text-sm shadow-lg">+ กรอกเอง</button>
           <button id="btn-scan-mob" class="flex-[1.5] py-3.5 rounded-2xl bg-indigo-600 text-white font-semibold text-sm shadow-lg">สแกนสลิป AI</button>
         </div>
+
+        <!-- Budget & Savings Plan Modal -->
+        ${state.showPlanModal ? `
+          <div class="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 overflow-y-auto">
+            <div class="bg-white rounded-3xl max-w-lg w-full p-5 space-y-5 my-auto max-h-[90vh] overflow-y-auto">
+              <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+                <div>
+                  <h3 class="font-bold text-slate-900">ตั้งแผนการออม &amp; งบรายหมวด</h3>
+                  <p class="text-xs text-slate-500">กำหนดเป้าหมายรายเดือนเพื่อติดตามใน Dashboard</p>
+                </div>
+                <button id="plan-modal-close" type="button" class="text-slate-400 text-sm px-2 py-1">✕</button>
+              </div>
+
+              <!-- Savings Goal Settings -->
+              <div class="p-4 rounded-2xl bg-emerald-50/60 border border-emerald-200 space-y-3">
+                <h4 class="text-xs font-bold text-emerald-900">1. เป้าหมายการออมเงินประจำเดือน</h4>
+
+                <div>
+                  <label class="block text-xs text-slate-600 mb-1">ชื่อเป้าหมายการออม</label>
+                  <input id="plan-goal-name" type="text" value="${esc(state.planDraft.savingsGoalName)}" placeholder="เช่น เงินออมลงทุน, เงินสำรองฉุกเฉิน" class="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl" />
+                </div>
+
+                <div class="grid grid-cols-2 gap-2">
+                  <button id="plan-mode-amount" type="button" class="py-2 rounded-xl text-xs font-semibold border ${state.planDraft.savingsMode === "amount" ? "bg-emerald-600 text-white border-emerald-600" : "bg-white text-slate-600 border-slate-200"}">
+                    ระบุเป็นจำนวนเงิน (บาท)
+                  </button>
+                  <button id="plan-mode-percent" type="button" class="py-2 rounded-xl text-xs font-semibold border ${state.planDraft.savingsMode === "percent" ? "bg-emerald-600 text-white border-emerald-600" : "bg-white text-slate-600 border-slate-200"}">
+                    ระบุเป็น % ของรายรับ
+                  </button>
+                </div>
+
+                <div>
+                  <label class="block text-xs text-slate-600 mb-1">
+                    ${state.planDraft.savingsMode === "percent" ? "สัดส่วนเงินออมเป้าหมาย (% ของรายรับต่อเดือน)" : "ยอดเงินออมเป้าหมาย (บาท / เดือน)"}
+                  </label>
+                  <input id="plan-savings-val" type="number" step="0.01" min="0" value="${esc(state.planDraft.savingsValue)}" placeholder="${state.planDraft.savingsMode === "percent" ? "เช่น 20" : "เช่น 10000"}" class="w-full px-3.5 py-2 text-base font-bold bg-white border border-slate-300 rounded-xl" />
+                </div>
+              </div>
+
+              <!-- Category Budgets Settings -->
+              <div class="space-y-2.5">
+                <div class="flex items-center justify-between">
+                  <h4 class="text-xs font-bold text-slate-800">2. ตั้งงบประมาณรายจ่ายแยกตามหมวด (บาท / เดือน)</h4>
+                  <span class="text-[11px] text-slate-400">เว้นว่างหรือใส่ 0 หากไม่จำกัดงบ</span>
+                </div>
+
+                <div class="space-y-2">
+                  ${expenseCategoriesList.map((c) => {
+                    const val = state.planDraft.budgets[c.name] || "";
+                    return `
+                      <div class="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-slate-50 border border-slate-200/80">
+                        <div class="flex items-center gap-2 min-w-0">
+                          <span class="w-3 h-3 rounded-full shrink-0" style="background:${c.color}"></span>
+                          <span class="text-sm font-medium text-slate-800 truncate">${esc(c.name)}</span>
+                        </div>
+                        <input data-bcat="${esc(c.name)}" type="number" step="100" min="0" value="${esc(val)}" placeholder="0" class="plan-budget-input w-32 px-3 py-1.5 text-right text-sm font-semibold bg-white border border-slate-300 rounded-xl" />
+                      </div>
+                    `;
+                  }).join("")}
+                </div>
+              </div>
+
+              <div class="pt-2 flex gap-2">
+                <button id="plan-modal-cancel" type="button" class="flex-1 py-2.5 rounded-xl border border-slate-200 text-slate-600 text-sm font-semibold">ยกเลิก</button>
+                <button id="plan-modal-save" type="button" class="flex-[1.5] py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold">บันทึกแผนงบ &amp; การออม</button>
+              </div>
+            </div>
+          </div>
+        ` : ""}
 
         ${state.isModalOpen ? `
           <div class="fixed inset-0 z-40 bg-slate-900/60 flex items-center justify-center p-3 overflow-y-auto">
@@ -947,6 +1217,56 @@
 
       const byId = (id) => document.getElementById(id);
 
+      // Plan Modal Events
+      if (byId("btn-plan")) byId("btn-plan").onclick = openPlanModal;
+      if (byId("btn-plan-card")) byId("btn-plan-card").onclick = openPlanModal;
+      if (byId("plan-modal-close")) byId("plan-modal-close").onclick = () => { state.showPlanModal = false; render(); };
+      if (byId("plan-modal-cancel")) byId("plan-modal-cancel").onclick = () => { state.showPlanModal = false; render(); };
+
+      const syncPlanDraft = () => {
+        if (byId("plan-goal-name")) state.planDraft.savingsGoalName = byId("plan-goal-name").value;
+        if (byId("plan-savings-val")) state.planDraft.savingsValue = byId("plan-savings-val").value;
+        document.querySelectorAll(".plan-budget-input").forEach((inp) => {
+          const c = inp.getAttribute("data-bcat");
+          state.planDraft.budgets[c] = inp.value;
+        });
+      };
+
+      if (byId("plan-mode-amount")) {
+        byId("plan-mode-amount").onclick = () => {
+          syncPlanDraft();
+          state.planDraft.savingsMode = "amount";
+          render();
+        };
+      }
+      if (byId("plan-mode-percent")) {
+        byId("plan-mode-percent").onclick = () => {
+          syncPlanDraft();
+          state.planDraft.savingsMode = "percent";
+          render();
+        };
+      }
+      if (byId("plan-modal-save")) {
+        byId("plan-modal-save").onclick = () => {
+          syncPlanDraft();
+          const cleanedBudgets = {};
+          Object.entries(state.planDraft.budgets).forEach(([k, v]) => {
+            const num = parseFloat(v);
+            if (!isNaN(num) && num > 0) cleanedBudgets[k] = num;
+          });
+          state.plan = {
+            savingsMode: state.planDraft.savingsMode,
+            savingsValue: Math.max(0, parseFloat(state.planDraft.savingsValue) || 0),
+            savingsGoalName: (state.planDraft.savingsGoalName || "").trim() || "เป้าหมายการออมประจำเดือน",
+            budgets: cleanedBudgets,
+          };
+          savePlan();
+          state.showPlanModal = false;
+          render();
+        };
+      }
+
+      // Month Selector Events
       if (byId("month-select")) {
         byId("month-select").onchange = (e) => {
           state.selectedMonth = e.target.value;
@@ -976,6 +1296,7 @@
         };
       }
 
+      // Category Modal Events
       if (byId("btn-cats")) byId("btn-cats").onclick = () => { state.newCatName = ""; state.showCatModal = true; render(); };
       if (byId("cat-modal-close")) byId("cat-modal-close").onclick = () => { state.showCatModal = false; render(); };
       if (byId("modal-cat-name")) byId("modal-cat-name").oninput = (e) => { state.newCatName = e.target.value; };
