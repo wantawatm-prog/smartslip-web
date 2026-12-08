@@ -88,7 +88,7 @@
       isScanning: false,
       scanError: "",
       duplicateWarning: false,
-      previewImage: null,
+      previewImage: null, // ใช้แสดงตรวจทานชั่วคราวขณะสแกน ไม่บันทึกลงรายการ
       zoomImage: null,
       zoomScale: 1,
       form: {
@@ -109,7 +109,13 @@
         const pin = localStorage.getItem("smartslip_pin_v2");
         const cats = localStorage.getItem("smartslip_cats_v2");
         const plan = localStorage.getItem("smartslip_plan_v1");
-        if (tx) state.transactions = JSON.parse(tx);
+        if (tx) {
+          const parsedTx = JSON.parse(tx);
+          // ล้าง slipImage เก่าที่อาจค้างอยู่เพื่อคืนพื้นที่ localStorage
+          state.transactions = Array.isArray(parsedTx)
+            ? parsedTx.map((t) => ({ ...t, slipImage: null }))
+            : [];
+        }
         if (pin) state.pin = pin;
         if (cats) {
           const parsedCats = JSON.parse(cats);
@@ -133,7 +139,11 @@
 
     function saveStorage() {
       try {
-        localStorage.setItem("smartslip_tx_v2", JSON.stringify(state.transactions));
+        const lightweightTx = state.transactions.map(({ slipImage, ...rest }) => ({
+          ...rest,
+          slipImage: null,
+        }));
+        localStorage.setItem("smartslip_tx_v2", JSON.stringify(lightweightTx));
       } catch (e) {
         alert("พื้นที่เก็บข้อมูลบนเบราว์เซอร์เต็ม แนะนำให้ Export CSV และลบรายการเก่าบางส่วน");
       }
@@ -317,8 +327,8 @@
       const tx = state.transactions.find((t) => t.id === id);
       if (!tx) return;
       state.editingId = tx.id;
-      state.mode = tx.slipImage ? "scan" : "manual";
-      state.previewImage = tx.slipImage || null;
+      state.mode = "manual";
+      state.previewImage = null;
       state.scanError = "";
       state.duplicateWarning = false;
       state.inlineAddCat = false;
@@ -343,11 +353,12 @@
         alert("กรุณาระบุจำนวนเงินให้ถูกต้อง");
         return;
       }
+      // ไม่บันทึกรูป Slip ลงรายการเพื่อประหยัดพื้นที่เก็บข้อมูล
       const item = {
         id: state.editingId || String(Date.now()),
         ...state.form,
         amount: num,
-        slipImage: state.previewImage || null,
+        slipImage: null,
       };
       if (state.editingId) {
         state.transactions = state.transactions.map((t) => (t.id === state.editingId ? item : t));
@@ -357,6 +368,7 @@
       if (state.selectedMonth !== "all" && item.date && item.date.slice(0, 7) !== state.selectedMonth) {
         state.selectedMonth = item.date.slice(0, 7);
       }
+      state.previewImage = null;
       saveStorage();
       state.isModalOpen = false;
       render();
@@ -939,10 +951,7 @@
                       ${esc(tx.category.slice(0, 2))}
                     </div>
                     <div class="min-w-0">
-                      <div class="flex items-center gap-2">
-                        <p class="font-semibold text-sm text-slate-900 truncate">${esc(tx.merchant || tx.category)}</p>
-                        ${tx.slipImage ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-600 font-medium shrink-0">มีรูปสลิป</span>` : ""}
-                      </div>
+                      <p class="font-semibold text-sm text-slate-900 truncate">${esc(tx.merchant || tx.category)}</p>
                       <p class="text-xs text-slate-400 mt-0.5">${esc(tx.date)} ${tx.time ? "• " + esc(tx.time) : ""} • ${esc(tx.category)}</p>
                     </div>
                   </div>
@@ -1062,7 +1071,7 @@
                     ` : `
                       <label class="border-2 border-dashed border-indigo-200 hover:border-indigo-400 bg-indigo-50/40 rounded-2xl p-8 text-center cursor-pointer flex flex-col items-center justify-center min-h-[190px]">
                         <p class="text-sm font-semibold text-slate-800">แตะเพื่อเลือกรูปสลิป หรือ ถ่ายรูปใบเสร็จ</p>
-                        <p class="text-xs text-slate-500 mt-1">รูปจะแสดงค้างไว้ด้านข้างเพื่อให้ตรวจทานคู่กับข้อมูล</p>
+                        <p class="text-xs text-slate-500 mt-1">รูปจะแสดงค้างไว้เพื่อตรวจทานตอนสแกน และไม่บันทึกรูปลงเครื่องเพื่อประหยัดพื้นที่</p>
                         <input id="slip-file-input" type="file" accept="image/*" class="hidden" />
                       </label>
                     `}
@@ -1137,7 +1146,7 @@
                   <div class="pt-2 flex gap-2">
                     ${state.editingId ? `<button id="btn-delete" type="button" class="px-4 py-2.5 rounded-xl border border-rose-200 text-rose-600 text-xs font-semibold">ลบ</button>` : ""}
                     <button id="btn-save" type="button" class="flex-1 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold">
-                      ${state.editingId ? "บันทึกการแก้ไข" : "บันทึกรายการ"}
+                      ${state.editingId ? "บันทึกการแก้ไข" : "บันทึกรายการ (ไม่บันทึกรูป)"}
                     </button>
                   </div>
                 </div>
@@ -1352,7 +1361,7 @@
         el.onclick = () => openEditModal(el.getAttribute("data-txid"));
       });
 
-      if (byId("close-modal")) byId("close-modal").onclick = () => { state.isModalOpen = false; render(); };
+      if (byId("close-modal")) byId("close-modal").onclick = () => { state.previewImage = null; state.isModalOpen = false; render(); };
       if (byId("mode-scan")) byId("mode-scan").onclick = () => { state.mode = "scan"; render(); };
       if (byId("mode-manual")) byId("mode-manual").onclick = () => { state.mode = "manual"; render(); };
       if (byId("slip-file-input")) byId("slip-file-input").onchange = (e) => handleImageUpload(e.target.files?.[0]);
